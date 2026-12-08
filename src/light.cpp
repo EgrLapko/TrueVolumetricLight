@@ -657,18 +657,35 @@ namespace
 		std::fprintf(f, "[Rendering/RT]\r\n%s=%s\r\n", RAY_REACH_KEY, RAY_REACH_VALUES[s_ray_reach]);
 		s_ray_reach_failed = std::fclose(f) != 0;
 	}
-	struct scene_build
+	// The game's scenes for rays (its top level acceleration structures), by address. On 2026-12-08 the GPU hung twice
+	// tracing them, each a while after DLSS went from Performance to Quality: in this add-on's ray pass (07:44) and in
+	// WET WET WET's pick of the scene (07:52), the two add-ons that trace the game's scenes. Tracing a scene whose memory
+	// the game has freed or built something else into can go on forever, without a page fault. Until 0.3.1 any address
+	// built in the last 250 ms was taken. Now only the scenes the game built in its latest frame with builds (this frame
+	// or the last), and only at an address it has kept building for SCENE_SETTLE_FRAMES frames (a new address, after the
+	// game rebuilt its scenes for a new resolution, waits half a second or so); still at most 250 ms old. Each of the
+	// game's two scenes goes round three buffers (WET WET WET's scene log, 2026-12-08): an address is built every third
+	// frame, so its streak goes on through gaps of up to SCENE_RING_FRAMES (the 0.3.2 test build at first allowed one missed
+	// frame: no address ever settled, and the fires' shadows stayed on the atlas).
+	struct scene_track
 	{
-		uint64_t va;        // its GPU address
+		uint64_t va;                      // its GPU address (0: a free entry)
 		uint32_t instances;
-		uint64_t time;      // GetTickCount64
+		uint64_t first_frame, last_frame; // built from first_frame to last_frame, never more than SCENE_RING_FRAMES apart (our frames: s_scene_frame)
+		uint64_t time;                    // GetTickCount64 at the last build
+		uint64_t order;                   // s_scene_order at the last build (GetTickCount64 has 16 ms steps: a frame's builds tie)
 	};
-	constexpr uint32_t SCENE_BUILDS = 8;
-	constexpr uint64_t SCENE_FRESH_MS = 250; // older ones are not used (ray tracing turned off: the game may free them)
+	constexpr uint32_t SCENE_TRACKS = 12; // two scenes of three buffers each, and room
+	constexpr uint64_t SCENE_SETTLE_FRAMES = 30;
+	constexpr uint64_t SCENE_RING_FRAMES = 4;
+	constexpr uint64_t SCENE_FRESH_MS = 250;
 	std::mutex s_scene_mutex;
-	scene_build s_scene_builds[SCENE_BUILDS] = {};
-	uint32_t s_scene_next = 0;
-	// What the last frame did with them, for Details: 0 Fire shadows off, 1 from the atlas by choice, 2 no scene, 3 rays
+	scene_track s_scene_tracks[SCENE_TRACKS] = {};
+	uint64_t s_scene_frame = 1; // counted by next_scene_frame: frames the light went in with a scene built since the last (under the mutex)
+	bool s_scene_built = false; // a scene built since next_scene_frame last counted
+	uint64_t s_scene_order = 0; // counts the builds
+	// What the last frame did with them, for Details: 0 Fire shadows off, 1 from the atlas by choice, 2 no scene, 3 rays,
+	// 4 the scene is settling (from the atlas meanwhile)
 	std::atomic<uint32_t> s_ray_state { 0 };
 	std::atomic<uint32_t> s_ray_instances { 0 };
 
@@ -678,30 +695,84 @@ namespace
 		if (type != acceleration_structure_type::top_level || dest.handle == 0 || input_count == 0 || inputs == nullptr ||
 			inputs[0].type != acceleration_structure_build_input_type::instances)
 			return false;
+		const uint32_t count = inputs[0].instances.count;
+		const uint64_t now = GetTickCount64();
 		std::lock_guard<std::mutex> lock(s_scene_mutex);
-		s_scene_builds[s_scene_next++ % SCENE_BUILDS] = { dest.handle, inputs[0].instances.count, GetTickCount64() };
+		const uint64_t frame = s_scene_frame;
+		s_scene_built = true;
+		const uint64_t order = ++s_scene_order;
+		scene_track *entry = nullptr, *oldest = &s_scene_tracks[0];
+		for (scene_track &e : s_scene_tracks)
+		{
+			if (e.va == dest.handle)
+			{
+				entry = &e;
+				break;
+			}
+			if (e.order < oldest->order)
+				oldest = &e;
+		}
+		if (entry == nullptr)
+		{
+			*oldest = { dest.handle, count, frame, frame, now, order };
+			return false;
+		}
+		if (entry->last_frame + SCENE_RING_FRAMES < frame || now - entry->time > SCENE_FRESH_MS)
+			entry->first_frame = frame;
+		entry->last_frame = frame;
+		entry->instances = count;
+		entry->time = now;
+		entry->order = order;
 		return false;
 	}
 
-	// The game's last two scenes built lately: the larger first, then the other (the same if only one; 0: none)
-	void ray_scenes_now(uint64_t &larger, uint64_t &other, uint32_t &instances)
+	// A new frame for the scenes' ages (each time the light goes in, before ray_scenes_now): counted only if the game
+	// built a scene since the last, so that going in twice a frame does not age them
+	void next_scene_frame()
+	{
+		std::lock_guard<std::mutex> lock(s_scene_mutex);
+		if (s_scene_built)
+			++s_scene_frame;
+		s_scene_built = false;
+	}
+
+	// The game's two scenes of this frame: the larger first, then the other (the same if only one; 0: none). settling:
+	// one is built but not long enough yet
+	void ray_scenes_now(uint64_t &larger, uint64_t &other, uint32_t &instances, bool &settling)
 	{
 		larger = other = 0;
 		instances = 0;
+		settling = false;
 		std::lock_guard<std::mutex> lock(s_scene_mutex);
-		const uint64_t now = GetTickCount64();
-		const scene_build *found[2] = {};
-		for (uint32_t n = 0; n < SCENE_BUILDS && found[1] == nullptr; ++n)
+		const uint64_t now = GetTickCount64(), frame = s_scene_frame;
+		// The game's latest frame with builds, if it is this one or the last; of the scenes built in it or the frame before
+		// (should its two builds fall on both sides of our count), the two built last
+		uint64_t latest = 0;
+		for (const scene_track &e : s_scene_tracks)
+			if (e.va != 0 && now - e.time <= SCENE_FRESH_MS)
+				latest = std::max(latest, e.last_frame);
+		if (latest == 0 || latest + 1 < frame)
+			return;
+		const scene_track *found[2] = {};
+		for (const scene_track &e : s_scene_tracks)
 		{
-			const scene_build &e = s_scene_builds[(s_scene_next + SCENE_BUILDS - 1 - n) % SCENE_BUILDS];
-			if (e.va == 0 || now - e.time > SCENE_FRESH_MS)
-				break;
-			if (found[0] == nullptr)
+			if (e.va == 0 || e.last_frame + 1 < latest || now - e.time > SCENE_FRESH_MS)
+				continue;
+			if (frame - e.first_frame < SCENE_SETTLE_FRAMES)
+			{
+				settling = true;
+				continue;
+			}
+			if (found[0] == nullptr || e.order > found[0]->order)
+			{
+				found[1] = found[0];
 				found[0] = &e;
-			else if (e.va != found[0]->va)
+			}
+			else if (found[1] == nullptr || e.order > found[1]->order)
 				found[1] = &e;
 		}
-		if (found[0] == nullptr)
+		// (while one of them settles, none: the other two picked would be one scene's buffers of two frames)
+		if (found[0] == nullptr || settling)
 			return;
 		if (found[1] == nullptr)
 			found[1] = found[0];
@@ -904,7 +975,10 @@ namespace
 	constexpr uint32_t POSTS_WITHOUT_CASCADE = 6; // that many post-processing draws in a row without one: no light
 	char s_hdr_status[256] = "Not run yet.";
 
-	// Whether the camera is within any of the cascades as last drawn (most of the way to its edge)
+	// Whether the camera is within any of the cascades as last drawn, or about the near one. The cascades are fitted
+	// to what the view saw, and the camera is a corner of that: in photo mode (which draws none while the world stands
+	// still) the camera turned put it past 0.9 of them all, and the light went out at some angles (2026-12-08). Twice
+	// the near cascade is still a few dozen metres, far from a scene of its own somewhere else.
 	bool camera_in_drawn_cascades(const frame_data &data)
 	{
 		const float *p = data.v[36];
@@ -913,7 +987,8 @@ namespace
 			if (data.cascade_frame[k] == 0)
 				continue;
 			const auto row = [&](int r) { const float *m = data.cascade[k][r]; return m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3]; };
-			if (std::fabs(row(0)) < 0.9f && std::fabs(row(1)) < 0.9f)
+			const float limit = k == 0 ? 2.0f : 1.0f;
+			if (std::fabs(row(0)) < limit && std::fabs(row(1)) < limit)
 				return true;
 		}
 		return false;
@@ -2562,11 +2637,13 @@ namespace
 		{
 			uint64_t larger = 0, other = 0;
 			uint32_t instances = 0;
+			bool settling = false;
+			next_scene_frame();
 			if ((s_fire_shadows && !s_rays_off) || s_show_rays)
-				ray_scenes_now(larger, other, instances);
+				ray_scenes_now(larger, other, instances, settling);
 			volumetric::ray_scenes(larger, other);
 			c.rays[0] = larger != 0 ? 1.0f : 0.0f;
-			s_ray_state = !s_fire_shadows ? 0u : s_rays_off ? 1u : larger == 0 ? 2u : 3u;
+			s_ray_state = !s_fire_shadows ? 0u : s_rays_off ? 1u : larger != 0 ? 3u : settling ? 4u : 2u;
 			s_ray_instances = instances;
 		}
 		uint64_t cb_offset = 0;
@@ -3326,7 +3403,8 @@ void light::draw_overlay(effect_runtime *runtime)
 			const uint32_t ray_state = s_ray_state.load();
 			detail("Fire shadows by rays: shader %s; %s", volumetric::ray_status(),
 				ray_state == 0 ? "Fire shadows off" : ray_state == 1 ? "from the atlas (By rays unticked)" :
-				ray_state == 2 ? "no ray-traced scene this frame (ray tracing and path tracing off): from the atlas" : "cast into the game's scene");
+				ray_state == 2 ? "no ray-traced scene this frame (ray tracing and path tracing off): from the atlas" :
+				ray_state == 4 ? "the game's scene is new, waiting for it to settle: from the atlas meanwhile" : "cast into the game's scene");
 			if (ray_state == 3)
 				detail("  the game's scene: %u instances", s_ray_instances.load());
 		}

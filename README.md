@@ -2,7 +2,7 @@
 
 Volumetric sunlight, fire glow and fire shadows in the haze for The Witcher 3 next-gen (DirectX 12): a ReShade 6.8 add-on (`TrueVolumetricLight.addon64`) and an optional companion (`TrueVolumetricLight.asi` with a small script mod) that tells it whether Geralt is indoors.
 
-This is the source of **0.3.1 beta**, the release published on Nexus Mods as `TrueVolumetricLight-0.3.1-beta.zip` (SHA-256 `c2d62ef889e62235d6d607c2426239e831130e669fca241a2faa97e77ba310d7`). `shaders/TrueVolumetricLight.hlsl` is byte for byte the file in that archive.
+This is the source of **0.3.2 beta**, the release published on Nexus Mods as `TrueVolumetricLight-0.3.2-beta.zip` (SHA-256 `4ded72eb2fa8c8a59c2b22e6b3e7e44a71732be9884a8ff08406ef2ec2dbe93f`). `shaders/TrueVolumetricLight.hlsl` is byte for byte the file in that archive. The source of 0.3.1 is the previous commit.
 
 Copyright (c) 2026 EgrLapko. All rights reserved. The source is published so the release can be reviewed and built; no licence to reuse it is granted. Third-party code it builds with is listed in `release/THIRD_PARTY_NOTICES.txt`.
 
@@ -62,7 +62,7 @@ This builds:
 
 ## Release layout
 
-`tools\package.ps1 -Version 0.3.1-beta -MainOnly` makes the archive from a build. Its files go into the game folder:
+`tools\package.ps1 -Version 0.3.2-beta -MainOnly` makes the archive from a build. Its files go into the game folder:
 
 - `bin\x64_dx12\TrueVolumetricLight.addon64`
 - `bin\x64_dx12\TrueVolumetricLight\TrueVolumetricLight.hlsl`

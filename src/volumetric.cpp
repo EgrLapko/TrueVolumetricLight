@@ -436,7 +436,8 @@ namespace
 		std::snprintf(text, sizeof(text), "TrueVolumetricLight: light textures made for a %ux%u image", width, height);
 		reshade::log::message(reshade::log::level::info, text);
 		s_scatter_width = s_scatter_height = s_accum_width = s_accum_height = 0;
-		if (!create_textures(dev, sw, sh, format::r16g16b16a16_float, s_scatter_tex, s_scatter_srv, s_scatter_uav) ||
+		// 32 bit floats: two layers of the haze, the near one and the distances packed as halves (see PackLayers)
+		if (!create_textures(dev, sw, sh, format::r32g32b32a32_float, s_scatter_tex, s_scatter_srv, s_scatter_uav) ||
 			!create_textures(dev, width, height, format::r16g16_float, s_accum_tex, s_accum_srv, s_accum_uav) ||
 			!create_textures(dev, width, height, format::r11g11b10_float, s_glow_tex, s_glow_srv, s_glow_uav))
 			return false;

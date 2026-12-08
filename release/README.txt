@@ -1,4 +1,4 @@
-True Volumetric Light 0.3.1 beta
+True Volumetric Light 0.3.2 beta
 ================================
 
 Volumetric sunlight for The Witcher 3: Wild Hunt next-gen (DirectX 12): shafts of light and shadow in the
@@ -214,6 +214,16 @@ Known limits of this beta
   within a few metres of a fire the glow shows through thin walls.
 - Fire shadows by rays (0.3.0) see what the game's scene for its rays holds: small things far away are left out
   until you come closer (see Ray scene reach), grass is not in it, and leaves cast no shadows.
+- Fire shadows by rays in 0.3.0 and 0.3.1 could hang the GPU now and then (the game freezes, then "device removed"),
+  with ray or path tracing on: the rays could go into the game's ray-traced scene while the game was still building a
+  new one (it keeps each scene in three buffers and rebuilds them in turn). From 0.3.2 a new scene is used only once
+  it has been built for 30 frames (about a second); meanwhile the fire shadows come from the shadow maps, and Details
+  says so.
+- Leaves, needles and thin branches against bright haze shimmered at their outlines: the haze is worked out at half
+  resolution, and with DLSS the depth under it shifts a little every frame. From 0.3.2 each point of the haze holds
+  both sides of such an edge, the near one and the far one: in a pine forest the shimmer is about two and a half times
+  lower than in 0.3.1. A faint shimmer stays at the thinnest needles, and a faint fringe can follow thin branches
+  when the camera moves fast.
 - Next to a character moving with a torch the glow can leave a faint trail (shorter from 0.2.4).
 - Up to 0.2.6 the whole picture could pulse between a brighter and a darker look several times a second, in some
   game sessions and not others (often from a dialogue with a vendor until a restart), with Details showing nothing
@@ -239,7 +249,9 @@ Known limits of this beta
   seconds in dialogues. From 0.2.5 it eases over the next 12 seconds instead. The Companion avoids the guess.
 - At some camera angles (in a forest under a heavy sky, in photo mode with the camera away from Geralt) the light
   could go out completely, or blink for a second or two as the camera swung, in 0.2.4 and earlier: the game skips
-  drawing its nearest shadows now and then, and the mod took that for a menu. Fixed in 0.2.5.
+  drawing its nearest shadows now and then, and the mod took that for a menu. Fixed in 0.2.5. Photo mode, which draws
+  no new shadows while the world stands still, could still turn the light off at some angles of the camera up to
+  0.3.1; fixed in 0.3.2.
 - Other add-ons: up to 0.2.3 the mod shared its bookkeeping in ReShade with add-ons built on the same ReShade helper
   code, and each could read or free what the other made. From 0.2.4 it keeps its own. If the game crashes right after
   a load only with this mod and another add-on together, please report both.

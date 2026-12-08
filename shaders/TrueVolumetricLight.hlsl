@@ -177,6 +177,52 @@ float GradientNoise(float2 pixel)
 	return frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
 }
 
+// A texel of the half resolution light covers several of the image's pixels, and at the edge of something in front of
+// the haze (a post, a branch against far hills) some of them show it and some what is behind it, with very different
+// haze in front. One distance a texel was not enough: each pixel took the neighbours of about its own distance, the
+// depth (jittered by DLSS every frame) chose them, and the edges shimmered, the more the denser the haze. So since
+// 0.3.2: a texel's ray goes to the farthest of what its pixels show (far) and keeps what it had gathered by the
+// nearest (near): both sides of an edge read their haze from the same texels, each at its own distance.
+// x sunlit haze, y all the haze (as if all sunlit), both 0..1
+struct Layers
+{
+	float2 far_haze, near_haze;
+	float far_d, near_d;
+};
+
+// In the half resolution light (32 bit floats): r and a the far haze, g the near haze as two halves, b the far and near
+// distances as two halves. Bit 30 of g is set so that small hazes do not make a denormal the GPU would flush to 0
+// (the halves are 0..1: their bit 14 is 0); the distances are at least 0.01 m, which keeps b normal.
+float4 PackLayers(Layers l)
+{
+	const uint near_bits = (f32tof16(saturate(l.near_haze.x)) << 16) | f32tof16(saturate(l.near_haze.y)) | 0x40000000u;
+	const uint d_bits = (f32tof16(clamp(l.far_d, 0.01, 60000.0)) << 16) | f32tof16(clamp(l.near_d, 0.01, 60000.0));
+	return float4(l.far_haze.x, asfloat(near_bits), asfloat(d_bits), l.far_haze.y);
+}
+
+Layers UnpackLayers(float4 s)
+{
+	Layers l;
+	const uint near_bits = asuint(s.g) & ~0x40000000u, d_bits = asuint(s.b);
+	l.far_haze = s.ra;
+	l.near_haze = float2(f16tof32(near_bits >> 16), f16tof32(near_bits & 0xFFFFu));
+	l.far_d = f16tof32(d_bits >> 16);
+	l.near_d = min(f16tof32(d_bits & 0xFFFFu), l.far_d);
+	return l;
+}
+
+// The haze along a texel's ray to distance d (x sunlit, y all), and how far d lies outside what the texel saw (gap,
+// metres: 0 between its near and far). Between near and far it is blended by the distance within what was marched
+// (March.x: a hillside at 900 m behind a post takes the far haze, not a blend toward the post's); nearer than near, the
+// near haze in proportion
+float2 HazeAt(Layers l, float d, out float gap)
+{
+	gap = max(max(l.near_d - d, d - l.far_d), 0.0);
+	const float n = min(l.near_d, March.x), f = min(l.far_d, March.x);
+	const float2 between = lerp(l.near_haze, l.far_haze, saturate((min(d, March.x) - n) / max(f - n, 1e-3)));
+	return d <= l.near_d ? l.near_haze * saturate(d / max(l.near_d, 1e-3)) : between;
+}
+
 // The game's haze colour seen in direction dir: blended from its colours toward the sun, across and away from it
 float3 HazeColorToward(float3 dir)
 {
@@ -295,21 +341,20 @@ float SunlitPoint(float3 world)
 	return visibility;
 }
 
-float4 Scatter(uint2 id, out float sunlit_cascades, out float4 history, out float keep);
+Layers Scatter(uint2 id, out float sunlit_cascades, out Layers history, out float2 keep);
 
-// This frame's sunlit haze of the group's 8 x 8 texels (below 0: outside the image). Last frame's is kept within what
-// the texels around hold now: kept as it was, the shadow of something that moves (a character in a shaft of light, a
-// swaying tree) stayed in the haze for half a second and trailed behind it.
-groupshared float g_haze_now[64];
+// This frame's sunlit haze of the group's 8 x 8 texels, far and near (below 0: outside the image). Last frame's is kept
+// within what the texels around hold now: kept as it was, the shadow of something that moves (a character in a shaft of
+// light, a swaying tree) stayed in the haze for half a second and trailed behind it.
+groupshared float2 g_haze_now[64];
 static const int CLAMP_REACH = 2; // texels each way (fewer at the group's edge)
 
-// Pass 1, half resolution: r the share of the view ray's haze that is sunlit, g transmittance, b view distance, a the
-// haze along it (as if all the air were sunlit)
+// Pass 1, half resolution: the haze along each texel's ray, far and near (see Layers, PackLayers)
 [numthreads(8, 8, 1)]
 void CSScatter(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex, uint3 group : SV_GroupID)
 {
-	float4 current = 0.0, history = 0.0;
-	float keep = 0.0;
+	Layers current = (Layers)0, history = (Layers)0;
+	float2 keep = 0.0; // far, near
 	const bool inside = all(id.xy < OutputSize.zw);
 	if (index == 0)
 	{
@@ -336,32 +381,34 @@ void CSScatter(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex, uint3
 		current = Scatter(id.xy, sunlit_cascades, history, keep);
 		uint unused;
 		InterlockedAdd(g_sunlit, uint(saturate(sunlit_cascades) * SUM_SCALE + 0.5), unused);
-		InterlockedAdd(g_all, uint(saturate(current.a) * SUM_SCALE + 0.5), unused);
+		InterlockedAdd(g_all, uint(saturate(current.far_haze.y) * SUM_SCALE + 0.5), unused);
 	}
-	g_haze_now[index] = inside ? current.r : -1.0;
+	g_haze_now[index] = inside ? float2(current.far_haze.x, current.near_haze.x) : -1.0;
 	GroupMemoryBarrierWithGroupSync();
 	if (inside)
 	{
-		float4 result = current;
-		if (keep > 0.0)
+		Layers result = current;
+		if (any(keep > 0.0))
 		{
 			const int2 at = int2(index % 8, index / 8);
-			float low = current.r, high = current.r;
+			float2 low = g_haze_now[index], high = low;
 			[unroll] for (int dy = -CLAMP_REACH; dy <= CLAMP_REACH; ++dy)
 			{
 				[unroll] for (int dx = -CLAMP_REACH; dx <= CLAMP_REACH; ++dx)
 				{
 					const int2 q = at + int2(dx, dy);
 					const int2 held = clamp(q, 0, 7);
-					const float v = all(q == held) ? g_haze_now[held.y * 8 + held.x] : -1.0;
-					low = v >= 0.0 ? min(low, v) : low;
-					high = v >= 0.0 ? max(high, v) : high;
+					const float2 v = all(q == held) ? g_haze_now[held.y * 8 + held.x] : -1.0;
+					low = v.x >= 0.0 ? min(low, v) : low;
+					high = v.x >= 0.0 ? max(high, v) : high;
 				}
 			}
-			history.r = clamp(history.r, low, high);
-			result = float4(lerp(current.rg, history.rg, keep), current.b, lerp(current.a, history.a, keep));
+			history.far_haze.x = clamp(history.far_haze.x, low.x, high.x);
+			history.near_haze.x = clamp(history.near_haze.x, low.y, high.y);
+			result.far_haze = lerp(current.far_haze, history.far_haze, keep.x);
+			result.near_haze = lerp(current.near_haze, history.near_haze, keep.y);
 		}
-		Output[id.xy] = result;
+		Output[id.xy] = PackLayers(result);
 	}
 	if (index == 0 && Params.w > 0.5)
 	{
@@ -402,9 +449,11 @@ float WispDensity(float3 p)
 
 // One march along a view ray (length_ metres, the cascades' start a and end b), steps started at jitter: x sunlit haze,
 // y transmittance, z haze as if all sunlit, w sunlit haze by the cascades alone (for telling rooms from the open: a
-// valley in a mountain's shadow is still the open)
-float4 MarchRay(float3 dir, float length_, float3 a[4], float3 b[4], float jitter, int steps)
+// valley in a mountain's shadow is still the open); near: x sunlit haze and y all the haze gathered by near_length
+// (the steps before it: blended over frames by the jitter, the haze up to it)
+float4 MarchRay(float3 dir, float length_, float near_length, float3 a[4], float3 b[4], float jitter, int steps, out float2 near)
 {
+	near = 0.0;
 	const float ds = length_ / steps;
 	float transmittance = 1.0, light = 0.0, light_lit = 0.0, light_cascades = 0.0;
 	// The wisps at wisp_d and wisp_d + WISP_SPACING along the ray
@@ -449,13 +498,16 @@ float4 MarchRay(float3 dir, float length_, float3 a[4], float3 b[4], float jitte
 		light_cascades += cascades;
 		light_lit += scattered;
 		transmittance *= step_transmittance;
+		if (d < near_length)
+			near = float2(light, light_lit);
 	}
 	return float4(light, transmittance, light_lit, light_cascades);
 }
 
-// This frame's light at a pixel of the half resolution light, with last frame's at the same point of the world
-// (history) and how much of that to keep (0: none usable); the caller blends the two and writes the pixel
-float4 Scatter(uint2 id, out float sunlit_cascades, out float4 history, out float keep)
+// This frame's light at a texel of the half resolution light (far and near: see Layers), with last frame's at the same
+// point of the world (history) and how much of each layer to keep (x far, y near; 0: none usable); the caller blends
+// them and writes the texel
+Layers Scatter(uint2 id, out float sunlit_cascades, out Layers history, out float2 keep)
 {
 	const float2 uv = (id.xy + 0.5) / float2(OutputSize.zw);
 
@@ -464,7 +516,32 @@ float4 Scatter(uint2 id, out float sunlit_cascades, out float4 history, out floa
 	const float3 far_point = RelativePosition(uv, depth > 0.0 ? depth : 1e-6);
 	const float distance = depth > 0.0 ? length(far_point) : SKY_DISTANCE;
 	const float3 dir = normalize(far_point);
-	const float length_ = min(distance, March.x);
+
+	// The nearest and farthest of what the image's pixels in this texel show: the depth texels the composite pass reads
+	// for them (the four around each), and one more each way (at most 8 x 8). DLSS moves the depth by up to half a
+	// texel every frame: without the margin a pine needle or a gap of sky between needles, thinner than a depth texel,
+	// went in and out of the texel's reach, its near or far distance jumped, its last frame was left out for being of
+	// another distance and the edges of a forest against the sky flickered (0.3.2 test video of 2026-12-08, 09:27)
+	float near_d = distance, far_d = distance;
+	{
+		const float2 size = float2(OutputSize.zw);
+		const float2 lo = DepthRect.xy + (id.xy / size) * DepthRect.zw - 0.5;
+		const float2 hi = DepthRect.xy + ((id.xy + 1.0) / size) * DepthRect.zw - 0.5;
+		const int2 first = max(int2(floor(lo)) - 1, 0);
+		const int2 last = min(min(int2(floor(hi)) + 2, int2(InputSize.xy) - 1), first + 7);
+		[loop] for (int ty = first.y; ty <= last.y; ++ty)
+		{
+			[loop] for (int tx = first.x; tx <= last.x; ++tx)
+			{
+				const float d = DepthTex.Load(int3(tx, ty, 0));
+				const float2 t_uv = (float2(tx, ty) + 0.5 - DepthRect.xy) / DepthRect.zw;
+				const float dist = d <= 0.0 ? SKY_DISTANCE : length(RelativePosition(t_uv, d));
+				near_d = min(near_d, dist);
+				far_d = max(far_d, dist);
+			}
+		}
+	}
+	const float length_ = min(far_d, March.x), near_length = min(near_d, March.x);
 
 	const float3 cam = CameraPos.xyz, end = cam + dir * length_;
 	float3 a[4], b[4];
@@ -478,10 +555,10 @@ float4 Scatter(uint2 id, out float sunlit_cascades, out float4 history, out floa
 	// A different start every frame (golden ratio steps), so that blended over frames the steps fill the ray evenly
 	const float jitter = frac(GradientNoise(float2(id.xy)) + float(Frame.x % 1024) * 0.618034);
 
-	// Last frame's light at the same point of the world, if it was for about as far a point
-	history = 0.0;
+	// Last frame's light at the same point of the world, each layer if it was for about as far a point
+	history = (Layers)0;
 	keep = 0.0;
-	float weight = 0.0;
+	float2 weight = 0.0; // far, near
 	float2 prev_uv = uv;
 	if (Frame.y != 0)
 	{
@@ -491,7 +568,8 @@ float4 Scatter(uint2 id, out float sunlit_cascades, out float4 history, out floa
 		if (PrevScreen(rel, reprojected))
 		{
 			prev_uv = reprojected;
-			const float expected = depth > 0.0 ? length(rel) : SKY_DISTANCE;
+			const float expected_far = far_d >= SKY_DISTANCE ? SKY_DISTANCE : length(cam + dir * far_d - PrevCameraPos.xyz);
+			const float expected_near = near_d >= SKY_DISTANCE ? SKY_DISTANCE : length(cam + dir * near_d - PrevCameraPos.xyz);
 			// Bilinear by hand, leaving out the texels that saw something at another distance
 			const float2 texel = prev_uv * float2(OutputSize.zw) - 0.5;
 			const int2 base = int2(floor(texel));
@@ -501,37 +579,57 @@ float4 Scatter(uint2 id, out float sunlit_cascades, out float4 history, out floa
 				const int2 p = base + int2(k & 1, k >> 1);
 				if (any(p < 0) || any(p >= int2(OutputSize.zw)))
 					continue;
-				const float4 h = ScatterTex.Load(int3(p, 0));
-				const float w = ((k & 1) ? f.x : 1.0 - f.x) * ((k >> 1) ? f.y : 1.0 - f.y) *
-					(abs(h.b - expected) < 0.05 * expected + 1.0 ? 1.0 : 0.0);
-				history += h * w;
-				weight += w;
+				const Layers h = UnpackLayers(ScatterTex.Load(int3(p, 0)));
+				const float bilinear = ((k & 1) ? f.x : 1.0 - f.x) * ((k >> 1) ? f.y : 1.0 - f.y);
+				const float w_far = bilinear * (abs(h.far_d - expected_far) < 0.05 * expected_far + 1.0 ? 1.0 : 0.0);
+				const float w_near = bilinear * (abs(h.near_d - expected_near) < 0.05 * expected_near + 1.0 ? 1.0 : 0.0);
+				history.far_haze += h.far_haze * w_far;
+				history.near_haze += h.near_haze * w_near;
+				weight += float2(w_far, w_near);
 			}
 		}
 	}
 
 	// A NaN or infinity in the history (broken matrices at a load) would be kept frame after frame and reach the game's
 	// image, where bloom spreads it into black or white squares: such history is dropped
-	if (!AllFinite(history))
+	if (!AllFinite(float4(history.far_haze, history.near_haze)))
 		weight = 0.0;
 
-	float4 marched = MarchRay(dir, length_, a, b, jitter, steps);
+	float2 near;
+	float4 marched = MarchRay(dir, length_, near_length, a, b, jitter, steps, near);
 	// Air with little history (just come into view) is marched twice, the second time between the first one's steps, so
 	// it is less grainy
-	if (weight < 0.5)
-		marched = (marched + MarchRay(dir, length_, a, b, frac(jitter + 0.5), steps)) * 0.5;
-	if (!AllFinite(marched))
+	if (min(weight.x, weight.y) < 0.5)
+	{
+		float2 near2;
+		marched = (marched + MarchRay(dir, length_, near_length, a, b, frac(jitter + 0.5), steps, near2)) * 0.5;
+		near = (near + near2) * 0.5;
+	}
+	if (!AllFinite(float4(marched.xzw, near.x)) || !AllFinite(near.yyyy))
+	{
 		marched = float4(0.0, 1.0, 0.0, 0.0);
-	const float4 current = float4(marched.x, marched.y, distance, marched.z);
+		near = 0.0;
+	}
+	Layers current;
+	current.far_haze = marched.xz;
+	current.near_haze = near;
+	current.far_d = far_d;
+	current.near_d = near_d;
 	sunlit_cascades = marched.w;
 
-	if (weight > 0.05)
+	// Mostly last frame's; less where some of it was left out (so edges do not drag) and while the view moves (less lag;
+	// held still, less shimmer)
+	const float moved = length((prev_uv - uv) * float2(OutputSize.zw));
+	const float most = lerp(0.97, 0.9, saturate(moved));
+	if (weight.x > 0.05)
 	{
-		history /= weight;
-		// Mostly last frame's; less where some of it was left out (so edges do not drag) and while the view moves (less
-		// lag; held still, less shimmer)
-		const float moved = length((prev_uv - uv) * float2(OutputSize.zw));
-		keep = lerp(0.97, 0.9, saturate(moved)) * saturate(weight);
+		history.far_haze /= weight.x;
+		keep.x = most * saturate(weight.x);
+	}
+	if (weight.y > 0.05)
+	{
+		history.near_haze /= weight.y;
+		keep.y = most * saturate(weight.y);
 	}
 	return current;
 }
@@ -1584,31 +1682,49 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
 	float2 near_low = 1e9, near_high = -1e9, all_low = 1e9, all_high = -1e9;
 	float2 near_sum = 0.0, near_sum2 = 0.0; // and their mean and spread
 	float near_count = 0.0;
+	float2 edge_low = 1e9, edge_high = -1e9, edge_sum = 0.0, edge_sum2 = 0.0; // both sides of edges, for a still view
+	float edge_count = 0.0;
 	[unroll] for (int y = -1; y <= 1; ++y)
 	{
 		[unroll] for (int x = -1; x <= 1; ++x)
 		{
 			const int2 p = clamp(centre + int2(x, y), int2(0, 0), int2(OutputSize.zw) - 1);
-			const float4 s = ScatterTex.Load(int3(p, 0));
+			const Layers s = UnpackLayers(ScatterTex.Load(int3(p, 0)));
 			const float boost = (x == 0 && y == 0) ? 2.0 : 1.0;
-			float match = 0.0; // how well this neighbour's distance fits any of the four depth texels around the pixel
+			// Each depth texel around the pixel takes this neighbour's haze at its own distance, weighted by how far that
+			// lies outside what the neighbour's ray saw (see Layers: an edge texel holds both sides)
 			[unroll] for (int corner_b = 0; corner_b < 4; ++corner_b)
 			{
-				const float wk = exp(-abs(s.b - corner_distance[corner_b]) / (0.05 * corner_distance[corner_b] + 0.5));
-				corner_sum[corner_b] += float3(s.r, s.a, 1.0) * wk * boost;
-				match = max(match, wk);
-			}
-			all_low = min(all_low, s.ra);
-			all_high = max(all_high, s.ra);
-			// At an edge (a rope, a tower against the sky) the four depth texels are of both sides, and so is the range:
-			// the light then evens out over frames as DLSS moves its samples, instead of keeping the depth's steps
-			if (match > 0.3)
-			{
-				near_low = min(near_low, s.ra);
-				near_high = max(near_high, s.ra);
-				near_sum += s.ra;
-				near_sum2 += s.ra * s.ra;
-				near_count += 1.0;
+				const float dc = corner_distance[corner_b];
+				float gap;
+				const float2 v = HazeAt(s, dc, gap);
+				const float wk = exp(-gap / (0.05 * dc + 0.5));
+				corner_sum[corner_b] += float3(v, 1.0) * wk * boost;
+				all_low = min(all_low, v);
+				all_high = max(all_high, v);
+				// At an edge (a rope, a tower against the sky) the four depth texels are of both sides, and so is the
+				// range: the light then evens out over frames as DLSS moves its samples, instead of keeping the depth's steps
+				if (wk > 0.3)
+				{
+					near_low = min(near_low, v);
+					near_high = max(near_high, v);
+					near_sum += v;
+					near_sum2 += v * v;
+					near_count += 1.0;
+					// A neighbour that sees an edge (both layers) gives both sides to the range: the depth texels around the
+					// pixel, jittered by DLSS, are all of one side one frame and of the other the next, and a range of
+					// this frame's side alone cut the kept light to it every frame (outlines of leaves against the haze
+					// flickered, 0.3.2 test video of 2026-12-08). Only while the view holds still (below): as the camera
+					// moves, the far side uncovered behind a branch kept the branch's light, a trail (video of 09:42)
+					if (s.far_d > s.near_d * 1.1 + 1.0)
+					{
+						edge_low = min(edge_low, min(s.near_haze, s.far_haze));
+						edge_high = max(edge_high, max(s.near_haze, s.far_haze));
+						edge_sum += s.near_haze + s.far_haze;
+						edge_sum2 += s.near_haze * s.near_haze + s.far_haze * s.far_haze;
+						edge_count += 2.0;
+					}
+				}
 			}
 		}
 	}
@@ -1630,16 +1746,23 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
 	{
 		// The range: the neighbours' mean and spread (narrower than their extremes, which change with every jittered frame
 		// and made the kept light shimmer), within their extremes
-		const bool any_near = near_count > 0.0;
-		const float2 mean = any_near ? near_sum / near_count : 0.0;
-		const float2 spread = any_near ? sqrt(max(near_sum2 / near_count - mean * mean, 0.0)) : 0.0;
-		const float2 low = any_near ? max(near_low, mean - 1.5 * spread) : all_low;
-		const float2 high = any_near ? min(near_high, mean + 1.5 * spread) : all_high;
 		const float3 rel_now = RelativePosition(uv, depth > 0.0 ? depth : 1e-6);
 		float2 prev_uv;
 		if (PrevScreen(depth > 0.0 ? CameraPos.xyz + rel_now - PrevCameraPos.xyz : normalize(rel_now) * SKY_DISTANCE, prev_uv) &&
 			all(prev_uv > 0.0) && all(prev_uv < 1.0))
 		{
+			const float moved = length((prev_uv - uv) * OutputRect.zw);
+			// Both sides of edges count fully while this point moves less than a pixel (DLSS's jitter), none from two
+			const float still = 1.0 - smoothstep(0.5, 2.0, moved);
+			const float count = near_count + edge_count * still;
+			const bool any_near = count > 0.0;
+			const float2 mean = any_near ? (near_sum + edge_sum * still) / count : 0.0;
+			const float2 spread = any_near ? sqrt(max((near_sum2 + edge_sum2 * still) / count - mean * mean, 0.0)) : 0.0;
+			const bool any_edge = still > 0.0 && edge_count > 0.0;
+			const float2 range_low = any_edge ? min(near_low, edge_low) : near_low;
+			const float2 range_high = any_edge ? max(near_high, edge_high) : near_high;
+			const float2 low = any_near ? max(range_low, mean - 1.5 * spread) : all_low;
+			const float2 high = any_near ? min(range_high, mean + 1.5 * spread) : all_high;
 			// Bilinear by hand
 			const float2 texel = OutputRect.xy + prev_uv * OutputRect.zw - 0.5;
 			const int2 base = int2(floor(texel));
@@ -1651,7 +1774,6 @@ void CSComposite(uint3 id : SV_DispatchThreadID)
 			const float2 h11 = AccumTex.Load(int3(clamp(base + int2(1, 1), 0, last), 0));
 			const float2 history = clamp(lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y), low, high);
 			// Kept longer while the view holds still: the depth DLSS jitters every frame then evens out instead of shimmering
-			const float moved = length((prev_uv - uv) * OutputRect.zw);
 			const float2 blended = lerp(float2(light, light_lit), history, lerp(0.97, 0.85, saturate(moved * 0.5)));
 			light = blended.x;
 			light_lit = blended.y;

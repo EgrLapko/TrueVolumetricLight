@@ -13,7 +13,7 @@
 
 using namespace reshade::api;
 
-static constexpr const char *VERSION_TEXT = "0.3.1-beta"; // also in version.rc
+static constexpr const char *VERSION_TEXT = "0.3.2-beta"; // also in version.rc
 
 static std::atomic<uint32_t> s_draws { 0 };
 static std::atomic<uint32_t> s_dispatches { 0 };
