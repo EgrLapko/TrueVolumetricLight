@@ -1,0 +1,433 @@
+diff --git a/examples/utils/descriptor_tracking.cpp b/examples/utils/descriptor_tracking.cpp
+index 1dabbed..bbea79a 100644
+--- a/examples/utils/descriptor_tracking.cpp
++++ b/examples/utils/descriptor_tracking.cpp
+@@ -4,17 +4,92 @@
+  */
+ 
+ #include "reshade.hpp"
++#include "cpu_timing.hpp"
+ #include "descriptor_tracking.hpp"
++#include <d3d12.h>
++#include <algorithm>
++#include <cstring>
+ 
+ using namespace reshade::api;
+ 
++// The heap's data, or null if no descriptor of it was seen yet (the last one found per thread kept at hand)
++descriptor_tracking::descriptor_heap_data *descriptor_tracking::find_heap(descriptor_heap heap) const
++{
++	thread_local const descriptor_tracking *cached_owner = nullptr;
++	thread_local uint64_t cached_handle = 0;
++	thread_local descriptor_heap_data *cached_data = nullptr;
++	if (cached_owner == this && cached_handle == heap.handle)
++		return cached_data;
++	if (heap.handle == 0)
++		return nullptr;
++	for (uint32_t i = 0, slot = heap_slot(heap.handle); i < MAX_HEAPS; ++i, slot = (slot + 1) % MAX_HEAPS)
++	{
++		const uint64_t handle = heap_handles[slot].load(std::memory_order_acquire);
++		if (handle == 0)
++			return nullptr;
++		if (handle == heap.handle)
++		{
++			descriptor_heap_data *const data = const_cast<descriptor_heap_data *>(&heap_data[slot]);
++			if (data->descriptors.load(std::memory_order_acquire) == nullptr)
++				return nullptr; // (being added)
++			cached_owner = this;
++			cached_handle = heap.handle;
++			cached_data = data;
++			return data;
++		}
++	}
++	return nullptr;
++}
++
++// The heap's data with room for needed descriptors: made the heap's own size when first seen (D3D12: the handle is the
++// ID3D12DescriptorHeap, live while the game writes into it)
++descriptor_tracking::descriptor_heap_data *descriptor_tracking::heap_for_write(descriptor_heap heap, uint32_t needed)
++{
++	descriptor_heap_data *data = find_heap(heap);
++	if (data != nullptr && needed <= data->size.load(std::memory_order_acquire))
++		return data;
++	const std::lock_guard<std::mutex> lock(heap_mutex);
++	data = find_heap(heap);
++	if (data != nullptr && needed <= data->size.load(std::memory_order_acquire))
++		return data;
++	uint32_t size = needed;
++	if (heap.handle != 0)
++		size = (std::max)(size, reinterpret_cast<ID3D12DescriptorHeap *>(heap.handle)->GetDesc().NumDescriptors);
++	auto storage = std::make_unique<descriptor_entry[]>(size);
++	if (data != nullptr)
++	{
++		// (a heap made again at the same address, larger: what was kept is copied over)
++		const uint32_t old_size = data->size.load(std::memory_order_acquire);
++		std::memcpy(static_cast<void *>(storage.get()), data->descriptors.load(std::memory_order_acquire), sizeof(descriptor_entry) * (std::min)(old_size, size));
++	}
++	else
++	{
++		if (heap.handle == 0 || heap_count.load(std::memory_order_relaxed) >= MAX_HEAPS * 3 / 4)
++			return nullptr;
++		uint32_t slot = heap_slot(heap.handle);
++		while (heap_handles[slot].load(std::memory_order_relaxed) != 0)
++			slot = (slot + 1) % MAX_HEAPS;
++		data = &heap_data[slot];
++		data->size.store(size, std::memory_order_relaxed);
++		data->descriptors.store(storage.get(), std::memory_order_release);
++		heap_handles[slot].store(heap.handle, std::memory_order_release);
++		heap_count.store(heap_count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
++		heap_storage.push_back(std::move(storage));
++		return data;
++	}
++	data->descriptors.store(storage.get(), std::memory_order_release);
++	data->size.store(size, std::memory_order_release);
++	heap_storage.push_back(std::move(storage));
++	return data;
++}
++
+ buffer_range descriptor_tracking::get_buffer_range(descriptor_heap heap, uint32_t offset) const
+ {
+-	const descriptor_heap_data &heap_data = heaps.at(heap);
++	const descriptor_heap_data *const data = find_heap(heap);
+ 
+-	if (offset < heap_data.descriptors.size())
++	if (data != nullptr && offset < data->size.load(std::memory_order_acquire))
+ 	{
+-		const std::pair<descriptor_type, descriptor_data> &descriptor = heap_data.descriptors[offset];
++		const std::pair<descriptor_type, descriptor_data> &descriptor = data->descriptors.load(std::memory_order_acquire)[offset];
+ 
+ 		if (descriptor.first == descriptor_type::constant_buffer ||
+ 			descriptor.first == descriptor_type::shader_storage_buffer)
+@@ -26,11 +101,11 @@ buffer_range descriptor_tracking::get_buffer_range(descriptor_heap heap, uint32_
+ 
+ sampler descriptor_tracking::get_sampler(descriptor_heap heap, uint32_t offset) const
+ {
+-	const descriptor_heap_data &heap_data = heaps.at(heap);
++	const descriptor_heap_data *const data = find_heap(heap);
+ 
+-	if (offset < heap_data.descriptors.size())
++	if (data != nullptr && offset < data->size.load(std::memory_order_acquire))
+ 	{
+-		const std::pair<descriptor_type, descriptor_data> &descriptor = heap_data.descriptors[offset];
++		const std::pair<descriptor_type, descriptor_data> &descriptor = data->descriptors.load(std::memory_order_acquire)[offset];
+ 
+ 		if (descriptor.first == descriptor_type::sampler ||
+ 			descriptor.first == descriptor_type::sampler_with_resource_view)
+@@ -41,11 +116,11 @@ sampler descriptor_tracking::get_sampler(descriptor_heap heap, uint32_t offset)
+ }
+ resource_view descriptor_tracking::get_resource_view(descriptor_heap heap, uint32_t offset) const
+ {
+-	const descriptor_heap_data &heap_data = heaps.at(heap);
++	const descriptor_heap_data *const data = find_heap(heap);
+ 
+-	if (offset < heap_data.descriptors.size())
++	if (data != nullptr && offset < data->size.load(std::memory_order_acquire))
+ 	{
+-		const std::pair<descriptor_type, descriptor_data> &descriptor = heap_data.descriptors[offset];
++		const std::pair<descriptor_type, descriptor_data> &descriptor = data->descriptors.load(std::memory_order_acquire)[offset];
+ 
+ 		if (descriptor.first == descriptor_type::sampler_with_resource_view ||
+ 			descriptor.first == descriptor_type::buffer_shader_resource_view ||
+@@ -90,27 +165,34 @@ void descriptor_tracking::unregister_pipeline_layout(pipeline_layout layout)
+ 
+ static void on_init_device(device *device)
+ {
+-	device->create_private_data<descriptor_tracking>();
++	// (D3D12 only: the heaps are read as ID3D12DescriptorHeap; tools such as OptiScaler make a D3D11 device too)
++	if (device->get_api() == device_api::d3d12)
++		device->create_private_data<descriptor_tracking>();
+ }
+ static void on_destroy_device(device *device)
+ {
+-	device->destroy_private_data<descriptor_tracking>();
++	if (device->get_private_data<descriptor_tracking>() != nullptr)
++		device->destroy_private_data<descriptor_tracking>();
+ }
+ 
+ void descriptor_tracking::on_init_pipeline_layout(device *device, uint32_t count, const pipeline_layout_param *params, pipeline_layout layout)
+ {
+-	auto &ctx = *device->get_private_data<descriptor_tracking>();
+-	ctx.register_pipeline_layout(layout, count, params);
++	descriptor_tracking *const ctx = device->get_private_data<descriptor_tracking>();
++	if (ctx != nullptr)
++		ctx->register_pipeline_layout(layout, count, params);
+ }
+ void descriptor_tracking::on_destroy_pipeline_layout(device *device, pipeline_layout layout)
+ {
+-	auto &ctx = *device->get_private_data<descriptor_tracking>();
+-	ctx.unregister_pipeline_layout(layout);
++	descriptor_tracking *const ctx = device->get_private_data<descriptor_tracking>();
++	if (ctx != nullptr)
++		ctx->unregister_pipeline_layout(layout);
+ }
+ 
+ bool descriptor_tracking::on_copy_descriptor_tables(device *device, uint32_t count, const descriptor_table_copy *copies)
+ {
+-	auto &ctx = *device->get_private_data<descriptor_tracking>();
++	descriptor_tracking *const ctx = device->get_private_data<descriptor_tracking>();
++	if (ctx == nullptr)
++		return false;
+ 
+ 	for (uint32_t i = 0; i < count; ++i)
+ 	{
+@@ -124,16 +206,17 @@ bool descriptor_tracking::on_copy_descriptor_tables(device *device, uint32_t cou
+ 		descriptor_heap dst_heap;
+ 		device->get_descriptor_heap_offset(copy.dest_table, copy.dest_binding, copy.dest_array_offset, &dst_heap, &dst_offset);
+ 
+-		descriptor_heap_data &src_pool_data = ctx.heaps[src_heap];
+-		descriptor_heap_data &dst_pool_data = ctx.heaps[dst_heap];
+-
+-		if (dst_offset + copy.count > dst_pool_data.descriptors.size())
+-			dst_pool_data.descriptors.grow_to_at_least(dst_offset + copy.count);
+-
+-		for (uint32_t k = 0; k < copy.count; ++k)
+-		{
+-			dst_pool_data.descriptors[dst_offset + k] = src_pool_data.descriptors[src_offset + k];
+-		}
++		descriptor_heap_data *const dst = ctx->heap_for_write(dst_heap, dst_offset + copy.count);
++		if (dst == nullptr)
++			continue;
++		descriptor_entry *const dst_entries = dst->descriptors.load(std::memory_order_acquire);
++		const descriptor_heap_data *const src = ctx->find_heap(src_heap);
++		const uint32_t src_size = src != nullptr ? src->size.load(std::memory_order_acquire) : 0;
++		if (src_offset + copy.count <= src_size)
++			std::memcpy(static_cast<void *>(dst_entries + dst_offset), src->descriptors.load(std::memory_order_acquire) + src_offset, sizeof(descriptor_entry) * copy.count);
++		else
++			for (uint32_t k = 0; k < copy.count; ++k)
++				dst_entries[dst_offset + k] = src_offset + k < src_size ? src->descriptors.load(std::memory_order_acquire)[src_offset + k] : descriptor_entry();
+ 	}
+ 
+ 	return false;
+@@ -141,7 +224,9 @@ bool descriptor_tracking::on_copy_descriptor_tables(device *device, uint32_t cou
+ 
+ bool descriptor_tracking::on_update_descriptor_tables(device *device, uint32_t count, const descriptor_table_update *updates)
+ {
+-	auto &ctx = *device->get_private_data<descriptor_tracking>();
++	descriptor_tracking *const ctx = device->get_private_data<descriptor_tracking>();
++	if (ctx == nullptr)
++		return false;
+ 
+ 	for (uint32_t i = 0; i < count; ++i)
+ 	{
+@@ -151,14 +236,14 @@ bool descriptor_tracking::on_update_descriptor_tables(device *device, uint32_t c
+ 		descriptor_heap heap;
+ 		device->get_descriptor_heap_offset(update.table, update.binding, update.array_offset, &heap, &offset);
+ 
+-		descriptor_heap_data &heap_data = ctx.heaps[heap];
+-
+-		if (offset + update.count > heap_data.descriptors.size())
+-			heap_data.descriptors.grow_to_at_least(offset + update.count);
++		descriptor_heap_data *const data = ctx->heap_for_write(heap, offset + update.count);
++		if (data == nullptr)
++			continue;
++		descriptor_entry *const entries = data->descriptors.load(std::memory_order_acquire);
+ 
+ 		for (uint32_t k = 0; k < update.count; ++k)
+ 		{
+-			std::pair<descriptor_type, descriptor_data> &descriptor = heap_data.descriptors[offset + k];
++			std::pair<descriptor_type, descriptor_data> &descriptor = entries[offset + k];
+ 
+ 			descriptor.first = update.type;
+ 
+@@ -190,21 +275,21 @@ bool descriptor_tracking::on_update_descriptor_tables(device *device, uint32_t c
+ 
+ void descriptor_tracking::register_events()
+ {
+-	reshade::register_event<reshade::addon_event::init_device>(on_init_device);
+-	reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
+-	reshade::register_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
+-	reshade::register_event<reshade::addon_event::destroy_pipeline_layout>(on_destroy_pipeline_layout);
++	reshade::register_event<reshade::addon_event::init_device>(TIMED(descriptor_part, on_init_device));
++	reshade::register_event<reshade::addon_event::destroy_device>(TIMED(descriptor_part, on_destroy_device));
++	reshade::register_event<reshade::addon_event::init_pipeline_layout>(TIMED(descriptor_part, on_init_pipeline_layout));
++	reshade::register_event<reshade::addon_event::destroy_pipeline_layout>(TIMED(descriptor_part, on_destroy_pipeline_layout));
+ 
+-	reshade::register_event<reshade::addon_event::copy_descriptor_tables>(on_copy_descriptor_tables);
+-	reshade::register_event<reshade::addon_event::update_descriptor_tables>(on_update_descriptor_tables);
++	reshade::register_event<reshade::addon_event::copy_descriptor_tables>(TIMED(descriptor_part, on_copy_descriptor_tables));
++	reshade::register_event<reshade::addon_event::update_descriptor_tables>(TIMED(descriptor_part, on_update_descriptor_tables));
+ }
+ void descriptor_tracking::unregister_events()
+ {
+-	reshade::unregister_event<reshade::addon_event::init_device>(on_init_device);
+-	reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
+-	reshade::unregister_event<reshade::addon_event::init_pipeline_layout>(on_init_pipeline_layout);
+-	reshade::unregister_event<reshade::addon_event::destroy_pipeline_layout>(on_destroy_pipeline_layout);
++	reshade::unregister_event<reshade::addon_event::init_device>(TIMED(descriptor_part, on_init_device));
++	reshade::unregister_event<reshade::addon_event::destroy_device>(TIMED(descriptor_part, on_destroy_device));
++	reshade::unregister_event<reshade::addon_event::init_pipeline_layout>(TIMED(descriptor_part, on_init_pipeline_layout));
++	reshade::unregister_event<reshade::addon_event::destroy_pipeline_layout>(TIMED(descriptor_part, on_destroy_pipeline_layout));
+ 
+-	reshade::unregister_event<reshade::addon_event::copy_descriptor_tables>(on_copy_descriptor_tables);
+-	reshade::unregister_event<reshade::addon_event::update_descriptor_tables>(on_update_descriptor_tables);
++	reshade::unregister_event<reshade::addon_event::copy_descriptor_tables>(TIMED(descriptor_part, on_copy_descriptor_tables));
++	reshade::unregister_event<reshade::addon_event::update_descriptor_tables>(TIMED(descriptor_part, on_update_descriptor_tables));
+ }
+diff --git a/examples/utils/descriptor_tracking.hpp b/examples/utils/descriptor_tracking.hpp
+index 26418b9..d097c09 100644
+--- a/examples/utils/descriptor_tracking.hpp
++++ b/examples/utils/descriptor_tracking.hpp
+@@ -5,14 +5,23 @@
+ 
+ #pragma once
+ 
++#include <atomic>
++#include <memory>
++#include <mutex>
+ #include <vector>
+-#include <concurrent_vector.h>
+ #include <concurrent_unordered_map.h>
+ 
++// True Volumetric Light: the descriptors kept in flat arrays the size of each heap (taken from the heap itself), found
++// through a small table of heaps with a cache of the last one, instead of a concurrent vector looked up in a concurrent
++// map twice per copy: the game copies tens of thousands of descriptors a frame, and that took ~7 ms of CPU a frame.
++
+ /// <summary>
+ /// An instance of this is automatically created for all devices and can be queried with <c>device->get_private_data&lt;descriptor_tracking&gt;()</c> (assuming descriptor tracking was registered via <see cref="descriptor_tracking::register_events"/>).
+ /// </summary>
+-class __declspec(uuid("f02b21ba-f5dd-44af-9e90-c54535a98ce3")) descriptor_tracking
++// A key of its own (ReShade's example has f02b21ba-f5dd-44af-9e90-c54535a98ce3): ReShade keeps private data per
++// object by this key for all add-ons together, so another add-on built with the example found this class under the
++// example's key, laid out differently, and read or wrote it as its own (and one of the two freed the other's).
++class __declspec(uuid("41a0f7ba-52cd-49ae-90cb-6280a95a91a6")) descriptor_tracking
+ {
+ public:
+ 	/// <summary>
+@@ -63,17 +72,23 @@ private:
+ 			reshade::api::sampler_with_resource_view t;
+ 		};
+ 	};
++	using descriptor_entry = std::pair<reshade::api::descriptor_type, descriptor_data>;
+ 	struct descriptor_heap_data
+ 	{
+-		concurrency::concurrent_vector<std::pair<reshade::api::descriptor_type, descriptor_data>> descriptors;
+-	};
+-	struct descriptor_heap_hash : std::hash<uint64_t>
+-	{
+-		size_t operator()(reshade::api::descriptor_heap handle) const
+-		{
+-			return std::hash<uint64_t>::operator()(handle.handle);
+-		}
++		std::atomic<descriptor_entry *> descriptors { nullptr };
++		std::atomic<uint32_t> size { 0 };
+ 	};
++	// (an open-addressing table: a heap's slot follows from its handle; heaps are never taken out)
++	static constexpr uint32_t MAX_HEAPS = 512;
++	std::atomic<uint64_t> heap_handles[MAX_HEAPS] = {};
++	descriptor_heap_data heap_data[MAX_HEAPS];
++	std::atomic<uint32_t> heap_count { 0 };
++	static uint32_t heap_slot(uint64_t handle) { return static_cast<uint32_t>((handle >> 6) * 0x9E3779B97F4A7C15ull >> 55); }
++	std::mutex heap_mutex;
++	std::vector<std::unique_ptr<descriptor_entry[]>> heap_storage; // all arrays ever made (a grown heap's old one stays:
++	                                                               // another thread may still be writing into it)
++	descriptor_heap_data *find_heap(reshade::api::descriptor_heap heap) const;
++	descriptor_heap_data *heap_for_write(reshade::api::descriptor_heap heap, uint32_t needed);
+ 
+ 	struct pipeline_layout_data
+ 	{
+@@ -88,6 +103,5 @@ private:
+ 		}
+ 	};
+ 
+-	concurrency::concurrent_unordered_map<reshade::api::descriptor_heap, descriptor_heap_data, descriptor_heap_hash> heaps;
+ 	concurrency::concurrent_unordered_map<reshade::api::pipeline_layout, pipeline_layout_data, pipeline_layout_hash> layouts;
+ };
+diff --git a/examples/utils/state_tracking.cpp b/examples/utils/state_tracking.cpp
+index a22f516..ef575d0 100644
+--- a/examples/utils/state_tracking.cpp
++++ b/examples/utils/state_tracking.cpp
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include "reshade.hpp"
++#include "cpu_timing.hpp"
+ #include "state_tracking.hpp"
+ 
+ using namespace reshade::api;
+@@ -126,7 +127,11 @@ static void on_bind_scissor_rects(command_list *cmd_list, uint32_t first, uint32
+ 
+ static void on_bind_descriptor_tables(command_list *cmd_list, shader_stage stages, pipeline_layout layout, uint32_t first, uint32_t count, const descriptor_table *tables, uint32_t dynamic_offset_count, const uint32_t *dynamic_offsets)
+ {
+-	auto &state = cmd_list->get_private_data<state_tracking>()->descriptor_tables[stages];
++	// (a list made before the add-on was loaded has none yet)
++	state_tracking *tracking = cmd_list->get_private_data<state_tracking>();
++	if (tracking == nullptr)
++		tracking = cmd_list->create_private_data<state_tracking>();
++	auto &state = tracking->descriptor_tables[stages];
+ 
+ 	if (layout != state.first)
+ 		state.second.clear(); // Layout changed, which resets all descriptor table bindings
+@@ -142,35 +147,37 @@ static void on_bind_descriptor_tables(command_list *cmd_list, shader_stage stage
+ 
+ static void on_reset_command_list(command_list *cmd_list)
+ {
+-	auto &state = *cmd_list->get_private_data<state_tracking>();
+-	state.clear();
++	if (state_tracking *const state = cmd_list->get_private_data<state_tracking>())
++		state->clear();
+ }
+ 
++// True Volumetric Light: only the bound descriptor tables are kept (all the add-on reads of this): tracking every
++// render target, pipeline, viewport and scissor bind of the game took several ms of CPU a frame in busy places
+ void state_tracking::register_events()
+ {
+-	reshade::register_event<reshade::addon_event::init_command_list>(on_init_command_list);
+-	reshade::register_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
++	reshade::register_event<reshade::addon_event::init_command_list>(TIMED(tracking_part, on_init_command_list));
++	reshade::register_event<reshade::addon_event::destroy_command_list>(TIMED(tracking_part, on_destroy_command_list));
+ 
+-	reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_render_targets_and_depth_stencil);
+-	reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+-	reshade::register_event<reshade::addon_event::bind_pipeline_states>(on_bind_pipeline_states);
+-	reshade::register_event<reshade::addon_event::bind_viewports>(on_bind_viewports);
+-	reshade::register_event<reshade::addon_event::bind_scissor_rects>(on_bind_scissor_rects);
+-	reshade::register_event<reshade::addon_event::bind_descriptor_tables>(on_bind_descriptor_tables);
++	// reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(TIMED(tracking_part, on_bind_render_targets_and_depth_stencil));
++	// reshade::register_event<reshade::addon_event::bind_pipeline>(TIMED(tracking_part, on_bind_pipeline));
++	// reshade::register_event<reshade::addon_event::bind_pipeline_states>(TIMED(tracking_part, on_bind_pipeline_states));
++	// reshade::register_event<reshade::addon_event::bind_viewports>(TIMED(tracking_part, on_bind_viewports));
++	// reshade::register_event<reshade::addon_event::bind_scissor_rects>(TIMED(tracking_part, on_bind_scissor_rects));
++	reshade::register_event<reshade::addon_event::bind_descriptor_tables>(TIMED(tracking_part, on_bind_descriptor_tables));
+ 
+-	reshade::register_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
++	reshade::register_event<reshade::addon_event::reset_command_list>(TIMED(tracking_part, on_reset_command_list));
+ }
+ void state_tracking::unregister_events()
+ {
+-	reshade::unregister_event<reshade::addon_event::init_command_list>(on_init_command_list);
+-	reshade::unregister_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
++	reshade::unregister_event<reshade::addon_event::init_command_list>(TIMED(tracking_part, on_init_command_list));
++	reshade::unregister_event<reshade::addon_event::destroy_command_list>(TIMED(tracking_part, on_destroy_command_list));
+ 
+-	reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_render_targets_and_depth_stencil);
+-	reshade::unregister_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+-	reshade::unregister_event<reshade::addon_event::bind_pipeline_states>(on_bind_pipeline_states);
+-	reshade::unregister_event<reshade::addon_event::bind_viewports>(on_bind_viewports);
+-	reshade::unregister_event<reshade::addon_event::bind_scissor_rects>(on_bind_scissor_rects);
+-	reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(on_bind_descriptor_tables);
++	// reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(TIMED(tracking_part, on_bind_render_targets_and_depth_stencil));
++	// reshade::unregister_event<reshade::addon_event::bind_pipeline>(TIMED(tracking_part, on_bind_pipeline));
++	// reshade::unregister_event<reshade::addon_event::bind_pipeline_states>(TIMED(tracking_part, on_bind_pipeline_states));
++	// reshade::unregister_event<reshade::addon_event::bind_viewports>(TIMED(tracking_part, on_bind_viewports));
++	// reshade::unregister_event<reshade::addon_event::bind_scissor_rects>(TIMED(tracking_part, on_bind_scissor_rects));
++	reshade::unregister_event<reshade::addon_event::bind_descriptor_tables>(TIMED(tracking_part, on_bind_descriptor_tables));
+ 
+-	reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset_command_list);
++	reshade::unregister_event<reshade::addon_event::reset_command_list>(TIMED(tracking_part, on_reset_command_list));
+ }
+diff --git a/examples/utils/state_tracking.hpp b/examples/utils/state_tracking.hpp
+index 1b78cde..ff47400 100644
+--- a/examples/utils/state_tracking.hpp
++++ b/examples/utils/state_tracking.hpp
+@@ -40,7 +40,10 @@ struct state_block
+ /// <summary>
+ /// An instance of this is automatically created for all command lists and can be queried with <c>cmd_list->get_private_data&lt;state_tracking&gt;()</c> (assuming state tracking was registered via <see cref="state_tracking::register_events"/>).
+ /// </summary>
+-class __declspec(uuid("c9abddf0-f9c2-4a7b-af49-89d8d470e207")) state_tracking : public state_block
++// True Volumetric Light: a key of its own (ReShade's example has c9abddf0-f9c2-4a7b-af49-89d8d470e207). ReShade keeps
++// private data per command list by this key for all add-ons together: with another add-on built with the example
++// (of another version, with its own C runtime) the two shared one object, each freeing or reading what the other made.
++class __declspec(uuid("654fa334-461f-460e-a46e-193ca5b436ce")) state_tracking : public state_block
+ {
+ public:
+ 	/// <summary>
