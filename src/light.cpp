@@ -674,11 +674,28 @@ namespace
 		uint64_t first_frame, last_frame; // built from first_frame to last_frame, never more than SCENE_RING_FRAMES apart (our frames: s_scene_frame)
 		uint64_t time;                    // GetTickCount64 at the last build
 		uint64_t order;                   // s_scene_order at the last build (GetTickCount64 has 16 ms steps: a frame's builds tie)
+		uint64_t first_time;              // GetTickCount64 at first_frame
+		uint64_t gap;                     // frames between its last two builds (for Details)
+		uint64_t builds;                  // builds at this address (for Details)
 	};
-	constexpr uint32_t SCENE_TRACKS = 12; // two scenes of three buffers each, and room
-	constexpr uint64_t SCENE_SETTLE_FRAMES = 30;
-	constexpr uint64_t SCENE_RING_FRAMES = 4;
-	constexpr uint64_t SCENE_FRESH_MS = 250;
+	// Two scenes of three buffers each on 2026-12-08; in the Chameleon (2026-12-14, 0.3.3-test's list) the game went round
+	// more addresses than the 12 kept then, so each came back to a forgotten entry and never settled: 64, and a streak
+	// goes on through gaps of up to SCENE_RING_FRAMES / SCENE_GAP_MS
+	constexpr uint32_t SCENE_TRACKS = 64;
+	// Settled: built SCENE_SETTLE_FRAMES frames in a row over at least SCENE_SETTLE_MS. Until 0.3.2 it was 30 frames: at
+	// 20 game frames a second (the Chameleon with path tracing, 2026-12-14) that was 1.5 s, and the scene there moved to
+	// new addresses so often that it hardly ever settled (the fires' shadows went between the atlas and the rays)
+	constexpr uint64_t SCENE_SETTLE_FRAMES = 6;
+	constexpr uint64_t SCENE_SETTLE_MS = 500;
+	constexpr uint64_t SCENE_RING_FRAMES = 16;
+	constexpr uint64_t SCENE_GAP_MS = 1000;
+	constexpr uint64_t SCENE_FRESH_MS = 250; // for use: built at most this long ago (and in the latest frame with builds)
+	// After the scene's depth changed (a new render size, a load), as strict as 0.3.2 for this long: while any address
+	// settles, no rays (the GPU hangs of 2026-12-08 came after DLSS went from Performance to Quality)
+	constexpr uint64_t SCENE_STRICT_MS = 2000;
+	std::atomic<uint64_t> s_scene_strict_until { 0 };
+	uint64_t s_scene_new_addresses = 0; // addresses first seen or seen again after a gap (s_scene_mutex), for Details
+	bool s_scene_beside_settling = false; // the last pick's scenes were taken while another address settled (s_scene_mutex)
 	std::mutex s_scene_mutex;
 	scene_track s_scene_tracks[SCENE_TRACKS] = {};
 	uint64_t s_scene_frame = 1; // counted by next_scene_frame: frames the light went in with a scene built since the last (under the mutex)
@@ -688,6 +705,7 @@ namespace
 	// 4 the scene is settling (from the atlas meanwhile)
 	std::atomic<uint32_t> s_ray_state { 0 };
 	std::atomic<uint32_t> s_ray_instances { 0 };
+	std::atomic<bool> s_ray_beside_settling { false };
 
 	bool on_build_acceleration_structure(command_list *, acceleration_structure_type type, acceleration_structure_build_flags, uint32_t input_count,
 		const acceleration_structure_build_input *inputs, resource, uint64_t, resource_view, resource_view dest, acceleration_structure_build_mode)
@@ -714,11 +732,18 @@ namespace
 		}
 		if (entry == nullptr)
 		{
-			*oldest = { dest.handle, count, frame, frame, now, order };
+			*oldest = { dest.handle, count, frame, frame, now, order, now, 0, 1 };
+			++s_scene_new_addresses;
 			return false;
 		}
-		if (entry->last_frame + SCENE_RING_FRAMES < frame || now - entry->time > SCENE_FRESH_MS)
+		entry->gap = frame - entry->last_frame;
+		++entry->builds;
+		if (entry->last_frame + SCENE_RING_FRAMES < frame || now - entry->time > SCENE_GAP_MS)
+		{
 			entry->first_frame = frame;
+			entry->first_time = now;
+			++s_scene_new_addresses;
+		}
 		entry->last_frame = frame;
 		entry->instances = count;
 		entry->time = now;
@@ -744,6 +769,7 @@ namespace
 		instances = 0;
 		settling = false;
 		std::lock_guard<std::mutex> lock(s_scene_mutex);
+		s_scene_beside_settling = false;
 		const uint64_t now = GetTickCount64(), frame = s_scene_frame;
 		// The game's latest frame with builds, if it is this one or the last; of the scenes built in it or the frame before
 		// (should its two builds fall on both sides of our count), the two built last
@@ -753,33 +779,90 @@ namespace
 				latest = std::max(latest, e.last_frame);
 		if (latest == 0 || latest + 1 < frame)
 			return;
-		const scene_track *found[2] = {};
+		const scene_track *found[SCENE_TRACKS] = {}; // the settled ones, the last built first
+		uint32_t found_count = 0;
 		for (const scene_track &e : s_scene_tracks)
 		{
 			if (e.va == 0 || e.last_frame + 1 < latest || now - e.time > SCENE_FRESH_MS)
 				continue;
-			if (frame - e.first_frame < SCENE_SETTLE_FRAMES)
+			if (frame - e.first_frame < SCENE_SETTLE_FRAMES || now - e.first_time < SCENE_SETTLE_MS)
 			{
 				settling = true;
 				continue;
 			}
-			if (found[0] == nullptr || e.order > found[0]->order)
-			{
-				found[1] = found[0];
-				found[0] = &e;
-			}
-			else if (found[1] == nullptr || e.order > found[1]->order)
-				found[1] = &e;
+			uint32_t k = found_count++;
+			for (; k > 0 && found[k - 1]->order < e.order; --k)
+				found[k] = found[k - 1];
+			found[k] = &e;
 		}
-		// (while one of them settles, none: the other two picked would be one scene's buffers of two frames)
-		if (found[0] == nullptr || settling)
+		if (found_count == 0 || (settling && now < s_scene_strict_until.load()))
 			return;
-		if (found[1] == nullptr)
-			found[1] = found[0];
-		const bool first_larger = found[0]->instances >= found[1]->instances;
-		larger = first_larger ? found[0]->va : found[1]->va;
-		other = first_larger ? found[1]->va : found[0]->va;
-		instances = std::max(found[0]->instances, found[1]->instances);
+		const scene_track *pick[2] = { found[0], found_count > 1 ? found[1] : found[0] };
+		if (settling)
+		{
+			// One scene is at a new address, settling: the two built last of the settled ones may be one scene's buffers
+			// of two frames. The other scene is the latest settled one with a clearly different count (only one of them has
+			// the ground in it); none: the first for both, as with one scene
+			pick[1] = found[0];
+			for (uint32_t k = 1; k < found_count; ++k)
+			{
+				const uint32_t a = found[0]->instances, b = found[k]->instances;
+				if (std::max(a, b) - std::min(a, b) > std::max(a, b) / 20)
+				{
+					pick[1] = found[k];
+					break;
+				}
+			}
+		}
+		s_scene_beside_settling = settling;
+		settling = false;
+		const bool first_larger = pick[0]->instances >= pick[1]->instances;
+		larger = first_larger ? pick[0]->va : pick[1]->va;
+		other = first_larger ? pick[1]->va : pick[0]->va;
+		instances = std::max(pick[0]->instances, pick[1]->instances);
+	}
+
+	// For Details: the scenes tracked now, the last built first, as text lines
+	std::string scene_list_text()
+	{
+		std::lock_guard<std::mutex> lock(s_scene_mutex);
+		const uint64_t now = GetTickCount64(), frame = s_scene_frame;
+		const scene_track *list[SCENE_TRACKS] = {};
+		uint32_t count = 0;
+		for (const scene_track &e : s_scene_tracks)
+		{
+			if (e.va == 0 || now - e.time > 5000)
+				continue;
+			uint32_t k = count++;
+			for (; k > 0 && list[k - 1]->order < e.order; --k)
+				list[k] = list[k - 1];
+			list[k] = &e;
+		}
+		static uint64_t s_rate_time = 0, s_rate_total = 0;
+		static float s_rate = 0.0f;
+		if (s_rate_time == 0 || now - s_rate_time >= 1000)
+		{
+			if (s_rate_time != 0)
+				s_rate = static_cast<float>(s_scene_new_addresses - s_rate_total) * 1000.0f / static_cast<float>(now - s_rate_time);
+			s_rate_time = now;
+			s_rate_total = s_scene_new_addresses;
+		}
+		char line[160];
+		std::snprintf(line, sizeof(line), "  scenes tracked %u, new addresses %.1f a second (%llu since the start)%s", count, s_rate,
+			static_cast<unsigned long long>(s_scene_new_addresses), now < s_scene_strict_until.load() ? "; strict after a new render size" : "");
+		std::string text = line;
+		uint32_t settled_count = 0;
+		for (uint32_t k = 0; k < count; ++k)
+			if (frame - list[k]->first_frame >= SCENE_SETTLE_FRAMES && now - list[k]->first_time >= SCENE_SETTLE_MS)
+				++settled_count;
+		// (the two built last: how often the game comes back to an address; the full list of 0.3.3-test was 9 lines)
+		uint64_t gaps[2] = {};
+		for (uint32_t k = 0; k < count && k < 2; ++k)
+			gaps[k] = list[k]->gap;
+		std::snprintf(line, sizeof(line), ", settled %u; the last two come back every %llu and %llu frames", settled_count,
+			static_cast<unsigned long long>(gaps[0]), static_cast<unsigned long long>(gaps[1]));
+		text += line;
+		return text;
 	}
 	// Toggle keys (F5 and F9 left out: the game's quick save and load)
 	struct key_choice { const char *name; uint32_t vk; };
@@ -1439,6 +1522,7 @@ namespace
 						static std::atomic<uint32_t> s_depth_logs { 0 };
 						if (was != 0)
 							s_depth_switches++;
+						s_scene_strict_until = GetTickCount64() + SCENE_STRICT_MS;
 						const uint32_t n = ++s_depth_logs;
 						if (n <= 48)
 						{
@@ -2645,6 +2729,10 @@ namespace
 			c.rays[0] = larger != 0 ? 1.0f : 0.0f;
 			s_ray_state = !s_fire_shadows ? 0u : s_rays_off ? 1u : larger != 0 ? 3u : settling ? 4u : 2u;
 			s_ray_instances = instances;
+			{
+				std::lock_guard<std::mutex> lock(s_scene_mutex);
+				s_ray_beside_settling = larger != 0 && s_scene_beside_settling;
+			}
 		}
 		uint64_t cb_offset = 0;
 		const resource terrain = { game_rows.buffer.handle != 0 ? s_terrain.load() : 0 };
@@ -3406,7 +3494,10 @@ void light::draw_overlay(effect_runtime *runtime)
 				ray_state == 2 ? "no ray-traced scene this frame (ray tracing and path tracing off): from the atlas" :
 				ray_state == 4 ? "the game's scene is new, waiting for it to settle: from the atlas meanwhile" : "cast into the game's scene");
 			if (ray_state == 3)
-				detail("  the game's scene: %u instances", s_ray_instances.load());
+				detail("  the game's scene: %u instances%s", s_ray_instances.load(),
+					s_ray_beside_settling.load() ? " (another address settles meanwhile)" : "");
+			if (ray_state >= 2)
+				detail("%s", scene_list_text().c_str());
 		}
 		ImGui::Spacing();
 		if (ImGui::Button("Copy report for a bug report"))

@@ -1,4 +1,4 @@
-True Volumetric Light 0.3.2 beta
+True Volumetric Light 0.3.3 beta
 ================================
 
 Volumetric sunlight for The Witcher 3: Wild Hunt next-gen (DirectX 12): shafts of light and shadow in the
@@ -218,7 +218,11 @@ Known limits of this beta
   with ray or path tracing on: the rays could go into the game's ray-traced scene while the game was still building a
   new one (it keeps each scene in three buffers and rebuilds them in turn). From 0.3.2 a new scene is used only once
   it has been built for 30 frames (about a second); meanwhile the fire shadows come from the shadow maps, and Details
-  says so.
+  says so. In 0.3.2 that check went wrong in busy places (taverns with many people, a low frame rate): the game cycles
+  its scenes through more buffers there than the mod kept track of, so it took them for new ones over and over and
+  the fire shadows kept jumping between the rays and the shadow maps (lamps and candles flickered). Fixed in 0.3.3: a
+  scene settles in half a second, the mod keeps track of up to 64 buffers, and one buffer still settling no longer
+  stops the rays into the others (except for two seconds after a change of the render size, as before).
 - Leaves, needles and thin branches against bright haze shimmered at their outlines: the haze is worked out at half
   resolution, and with DLSS the depth under it shifts a little every frame. From 0.3.2 each point of the haze holds
   both sides of such an edge, the near one and the far one: in a pine forest the shimmer is about two and a half times
